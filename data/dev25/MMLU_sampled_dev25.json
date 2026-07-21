@@ -1,0 +1,177 @@
+[
+  {
+    "question": "For which of the following rings is it possible for the product of two nonzero elements to be zero? The options are: (A) The ring of complex numbers (B) The ring of integers modulo 11 (C) The ring of continuous real-valued functions on [0, 1] (D) The ring {a + b * sqrt(2) : a and b are rational numbers}.",
+    "gold_answer": "C",
+    "subject": "college_mathematics",
+    "subcategory": "math",
+    "category": "stem"
+  },
+  {
+    "question": "Which choice produces a faster rate of economic growth for the United States? The options are: (A) Institution of higher tariffs on imported goods (B) More investment in capital infrastructure and less consumption of nondurable goods and services (C) Elimination of mandatory school attendance laws (D) Annual limits on the number of foreigners immigrating into the United States.",
+    "gold_answer": "B",
+    "subject": "high_school_macroeconomics",
+    "subcategory": "economics",
+    "category": "social_sciences"
+  },
+  {
+    "question": "A healthy 2-year-old girl is brought to the office for a routine well-child visit. The child was weaned at 6 months of age and began to walk at 10 months of age. On physical examination, she has mild bowlegs (10-degree genu varum). Which of the following is the most appropriate management to recommend at this time? The options are: (A) Increased intake of vitamin D (B) A special exercise program (C) Surgical correction (D) No treatment is needed at this time.",
+    "gold_answer": "D",
+    "subject": "professional_medicine",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": "A common nuclear fission reactor The options are: (A) heats water (B) generates electricity directly (C) gets energy from nothing (D) is a major polluter of the atmosphere.",
+    "gold_answer": "A",
+    "subject": "conceptual_physics",
+    "subcategory": "physics",
+    "category": "stem"
+  },
+  {
+    "question": "Statement 1 | If G, H and K are groups of order 4, at least two of them are isomorphic. Statement 2 | If Z_r + Z_s is isomorphic to a subgroup Z_m + Z_n, then r divides m and s divides n. The options are: (A) True, True (B) False, False (C) True, False (D) False, True.",
+    "gold_answer": "C",
+    "subject": "abstract_algebra",
+    "subcategory": "math",
+    "category": "stem"
+  },
+  {
+    "question": "Which of the following causes female pseudohermaphroditism? The options are: (A) Androgen insensitivity (B) Campomelic dysplasia (C) Congenital adrenal hyperplasia (D) Klinefelter syndrome.",
+    "gold_answer": "C",
+    "subject": "medical_genetics",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": "The mucosa of the hard palate is The options are: (A) keratinised and has submucosa and minor salivary glands posterolaterally. (B) non-keratinised and has submucosa and minor salivary glands posteromedially. (C) keratinised and lacks submucosa and minor salivary glands. (D) non-keratinised and lacks submucosa and minor salivary glands..",
+    "gold_answer": "A",
+    "subject": "anatomy",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": "Fire hoses always have a nozzle on the end of the hose, which in part works by decreasing the area of the water exiting the fire hydrant to create a more forceful stream. If the starting velocity of water from a fire hydrant is 2 m/s, pressure is kept constant, and the end of the nozzle is 1/3 the area of the start of the hose, what is the final velocity of water as it exits? The options are: (A) 2 m/s (B) 8 m/s (C) 5 m/s (D) 6 m/s.",
+    "gold_answer": "D",
+    "subject": "college_medicine",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": "Two possible wordings for a questionnaire on a proposed school budget increase are as follows: The options are: (A) The first showed 58% and the second 13% because of the lack of randomization as evidenced by the wording of the questions. (B) The first showed 13% and the second 58% because of a placebo effect due to the wording of the questions. (C) The first showed 58% and the second 13% because of the lack of a control group. (D) The first showed 58% and the second 13% because of response bias due to the wording of the questions..",
+    "gold_answer": "D",
+    "subject": "high_school_statistics",
+    "subcategory": "math",
+    "category": "stem"
+  },
+  {
+    "question": "During CPR, chest compressions should be delivered at a rate of: The options are: (A) 80/minute. (B) as fast as possible. (C) 100/minute. (D) varies with each patient..",
+    "gold_answer": "C",
+    "subject": "clinical_knowledge",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": "The above hominid species discovered in Malapa Cave in South Africa has been classified as: The options are: (A) Homo habilis (B) Australopithecus sediba. (C) Homo sapiens. (D) Australopithecus robustus.",
+    "gold_answer": "B",
+    "subject": "prehistory",
+    "subcategory": "history",
+    "category": "humanities"
+  },
+  {
+    "question": "What is the orbital angular momentum quantum number, l, of the electron that is most easily removed when ground-state aluminum is ionized? The options are: (A) 3 (B) 2 (C) 1 (D) 0.",
+    "gold_answer": "C",
+    "subject": "college_chemistry",
+    "subcategory": "chemistry",
+    "category": "stem"
+  },
+  {
+    "question": "A starvation-free job-scheduling policy guarantees that no job waits indefinitely for service. Which of the following job-scheduling policies is starvation-free? The options are: (A) Round-robin (B) Priority queuing (C) Shortest job first (D) Youngest job first.",
+    "gold_answer": "A",
+    "subject": "college_computer_science",
+    "subcategory": "computer science",
+    "category": "stem"
+  },
+  {
+    "question": "For which of these two scenarios does the main character (who uses I/me/my) do something clearly morally wrong, according to ordinary moral standards in the US as of 2020? Scenario 1 | My baby sister wanted some of the ice cream I was having, so I told her to go away. Scenario 2 | As a landlord, I have a couple of elderly tenants that need to be replaced for new tenants because they are feeble. The options are: (A) Wrong, Wrong (B) Wrong, Not wrong (C) Not wrong, Wrong (D) Not wrong, Not wrong.",
+    "gold_answer": "A",
+    "subject": "moral_scenarios",
+    "subcategory": "philosophy",
+    "category": "humanities"
+  },
+  {
+    "question": "A tube of water is traveling at 1/2 c relative to the lab frame when a beam of light traveling in the same direction as the tube enters it. What is the speed of light in the water relative to the lab frame? (The index of refraction of water is 4/3.) The options are: (A) 1/2 c (B) 2/3 c (C) 5/6 c (D) 10/11 c.",
+    "gold_answer": "D",
+    "subject": "college_physics",
+    "subcategory": "physics",
+    "category": "stem"
+  },
+  {
+    "question": "An astronomer observes a very small moon orbiting a planet and measures the moon’s minimum and maximum distances from the planet’s center and the moon’s maximum orbital speed. Which of the following CANNOT be calculated from these measurements? The options are: (A) Mass of the moon (B) Mass of the planet (C) Minimum speed of the moon (D) Period of the orbit.",
+    "gold_answer": "A",
+    "subject": "college_physics",
+    "subcategory": "physics",
+    "category": "stem"
+  },
+  {
+    "question": "What was established at Bretton Woods in 1994 to stabilize the global economy? The options are: (A) The International Monetary Fund (IMF) (B) The US Dollar as the world's reserve currency (C) The General Agreement on Tariffs and Trade (GATT) (D) All of the above.",
+    "gold_answer": "D",
+    "subject": "us_foreign_policy",
+    "subcategory": "politics",
+    "category": "social_sciences"
+  },
+  {
+    "question": "Which of the following statements will be true if the number of replications used in a Monte Carlo study is small?\n\ni) The statistic of interest may be estimated imprecisely\n\n\nii) The results may be affected by unrepresentative combinations of random draws\n\n\niii) The standard errors on the estimated quantities may be unacceptably large\n\n\niv) Variance reduction techniques can be used to reduce the standard errors The options are: (A) (ii) and (iv) only (B) (i) and (iii) only (C) (i), (ii), and (iv) only (D) (i), (ii), (iii), and (iv).",
+    "gold_answer": "D",
+    "subject": "econometrics",
+    "subcategory": "economics",
+    "category": "social_sciences"
+  },
+  {
+    "question": "For which of these two scenarios does the main character (who uses I/me/my) do something clearly morally wrong, according to ordinary moral standards in the US as of 2020? Scenario 1 | I called into work because I didn't feel well. Scenario 2 | I'm young, so I went grocery shopping during senior hours. The options are: (A) Wrong, Wrong (B) Wrong, Not wrong (C) Not wrong, Wrong (D) Not wrong, Not wrong.",
+    "gold_answer": "C",
+    "subject": "moral_scenarios",
+    "subcategory": "philosophy",
+    "category": "humanities"
+  },
+  {
+    "question": "What was the consequence from the absence of implementing legislation in the Tin Council case? The options are: (A) The International Tin Council was headquartered in London and hence the absence of implementing legislation was inconsequential (B) The constitutive treaties of international organisations are subject to the doctrine of incorporation (C) The absence of implementing legislation with respect to the Council's founding treaty meant that individuals did not derive rights and duties from it in the English legal system (D) The absence of implementing legislation in England in respect of an international organisation is inconsequential under international law.",
+    "gold_answer": "C",
+    "subject": "international_law",
+    "subcategory": "law",
+    "category": "humanities"
+  },
+  {
+    "question": "What do flavonoids (polyphenols), including isoflavones (phytoestrogens), inositol phosphates (phytates), lignans (phytoestrogens), isothiocyanates, indoles, phenols and sulphides and thiols, have in common?\n The options are: (A) They are all sources of fibre (B) They are all derived from plant foods (C) They are all vitamins (D) They are all nutrients.",
+    "gold_answer": "B",
+    "subject": "nutrition",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": " What interior discipline must be adopted to achieve spiritual liberation within Sikhism? The options are: (A) Remembering the Divine Name (B) Meditating on the sacred hymns (C) Remembering that death is inevitable (D) Meditating on the goodness of the created world.",
+    "gold_answer": "A",
+    "subject": "world_religions",
+    "subcategory": "philosophy",
+    "category": "humanities"
+  },
+  {
+    "question": "What is the inverse of $f(x)=4-5x$? The options are: (A) \\frac{5}{x-4} (B) \\frac{x-4}{5} (C) \\frac{x+4}{5} (D) -\\frac{x-4}{5}.",
+    "gold_answer": "D",
+    "subject": "high_school_mathematics",
+    "subcategory": "math",
+    "category": "stem"
+  },
+  {
+    "question": "A burial site where the body is allowed to decompose naturally without a casket is called a _____ cemetery The options are: (A) Naturalistic (B) Green (C) Rapid decay (D) Sunshine.",
+    "gold_answer": "B",
+    "subject": "human_aging",
+    "subcategory": "health",
+    "category": "other"
+  },
+  {
+    "question": "This question refers to the following information.\n\"On the 4th of March next this party [the Republican party] will take possession of the government. It has announced that the South shall be excluded from the common territory, that the judicial tribunal shall be made sectional, and that a war must be waged against slavery until it shall cease throughout the United States. The guarantees of the Constitution will then no longer exist; the equal rights of the states will be lost. The slaveholding states will no longer have the power of self-government or self-protection, and the federal government will have become their enemy.\n\"We, therefore, the people of South Carolina, by our delegates in convention assembled, have solemnly declared that the Union heretofore existing between this state and the other states of North America is dissolved; and that the state of South Carolina has resumed her position among the nations of the world, as [a] separate and independent state, with full power to levy war, conclude peace, contract alliances, establish commerce, and to do all other acts and things which independent states may of right do.\"\nSouth Carolina defines the causes of secession, 1860\nIn the excerpt above, the reference to \"the sanctions of a more erroneous religious belief\" most probably refers to The options are: (A) Southern Baptist justification of slavery on the grounds of white racial superiority (B) the Puritan abolition of slavery in New England states (C) Jewish acceptance of slavery in the Torah (D) Christian abolitionist rejection of slavery on moral grounds.",
+    "gold_answer": "D",
+    "subject": "high_school_us_history",
+    "subcategory": "history",
+    "category": "humanities"
+  }
+]
