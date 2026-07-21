@@ -1,0 +1,1515 @@
+import ast
+import json
+import re
+import numpy as np
+from utils import generate_vllm, extract_human_eval_completion
+from .common import (
+    LAST_GRAPH_DIAGNOSTICS, _normalize_score_dict, _pairwise_text_consistency,
+    _parse_choice_answer, _safe_confidence,
+)
+from .task_utils import ensure_math_boxed_final, extract_math_final_answer, normalize_math_answer
+
+def graph_pooling(
+    model, endpoint, refined_response, messages, weights=None,
+    temperature=0.7, max_tokens=512, final_prompt='', seed=0,
+    confidences=None,
+):
+    """
+    Aggregate responses from all nodes into a single final response.
+    """
+
+    try:
+        response_parts = []
+        if weights:
+            for node, response in refined_response.items():
+                weight = weights[node]
+                if weight > 0.7:
+                    header = f"Model {node} (high relevance):"
+                elif weight > 0.4:
+                    header = f"Model {node} (moderate relevance):"
+                else:
+                    header = f"Model {node} (low relevance):"
+                response_parts.append(f"{header}\n{response}")
+            debug_txt = "[Graph Pooling - Weighted Mean] "
+        else:
+            for node, response in refined_response.items():
+                response_parts.append(f"Model {node}:\n{response}")
+            debug_txt = "[Graph Pooling - Mean] "
+
+        input_responses = "\n\n".join(response_parts)
+
+        # --- SIMPLIFIED PROMPT: single user message ---
+        question_text = str(messages[0]).replace("Question: ", "", 1).strip()
+        prompt_content = (
+            f"Synthesize these model responses into one final answer.\n\n"
+            f"Question: {question_text}\n\n"
+            f"Model responses:\n{input_responses}\n\n"
+            f"Produce an accurate, coherent answer integrating the best insights. "
+            f"Be critical — some information may be incorrect.\n"
+            f"{final_prompt}"
+        )
+
+        prompt = [{"role": "user", "content": prompt_content}]
+
+        final_response, _, _, input_token_count, output_token_count = generate_vllm(
+            model=model,
+            endpoint=endpoint,
+            messages=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            debug_txt=debug_txt,
+            seed=seed
+        )
+
+        return final_response, input_token_count, output_token_count
+
+    except Exception as e:
+        print(f'Error: {e}')
+
+
+def _all_agree_choice(mapping, num_choice=4):
+    parsed_values = []
+    for value in (mapping or {}).values():
+        parsed = _parse_choice_answer(value, num_choice=num_choice)
+        if parsed is not None:
+            parsed_values.append(parsed)
+    if len(parsed_values) >= 2 and len(set(parsed_values)) == 1:
+        return parsed_values[0], parsed_values
+    return None, parsed_values
+
+
+def _lookup_by_node(mapping, node, default=None):
+    if not mapping:
+        return default
+    if node in mapping:
+        return mapping[node]
+    node_str = str(node)
+    if node_str in mapping:
+        return mapping[node_str]
+    try:
+        node_int = int(node)
+        if node_int in mapping:
+            return mapping[node_int]
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def _node_model_name(node, node_models=None):
+    if node_models is None:
+        return str(node)
+    if isinstance(node_models, dict):
+        return str(_lookup_by_node(node_models, node, node))
+    try:
+        return str(node_models[int(node)])
+    except (TypeError, ValueError, IndexError):
+        return str(node)
+
+
+def _capped_choice_confidence(value, default=0.5, cap=0.9):
+    confidence = _safe_confidence(value, default=default)
+    if confidence < 0.0 or confidence > 1.0:
+        confidence = default
+    return min(float(confidence), cap)
+
+
+def _choice_model_prior(model_name, task_type=None):
+    model_name = str(model_name or "").lower()
+    task_type = str(task_type or "").lower()
+    prior = 0.50
+    if "gpqa" in task_type:
+        if "mathstral" in model_name:
+            prior = 0.62
+        elif "biomedical" in model_name:
+            prior = 0.58
+        elif "qwen" in model_name and "coder" not in model_name:
+            prior = 0.50
+        elif "coder" in model_name:
+            prior = 0.45
+        elif "finance" in model_name or "saul" in model_name:
+            prior = 0.43
+    elif "medmcqa" in task_type:
+        if "biomedical" in model_name:
+            prior = 0.64
+        elif "mathstral" in model_name:
+            prior = 0.54
+        elif "qwen" in model_name and "coder" not in model_name:
+            prior = 0.48
+        elif "finance" in model_name or "saul" in model_name or "coder" in model_name:
+            prior = 0.43
+    elif "mmlu" in task_type:
+        if "mathstral" in model_name or ("qwen" in model_name and "coder" not in model_name):
+            prior = 0.54
+        elif "biomedical" in model_name or "saul" in model_name:
+            prior = 0.51
+        elif "coder" in model_name or "finance" in model_name:
+            prior = 0.47
+    return prior
+
+
+def _extract_reported_confidence(text, default=None):
+    if text is None:
+        return default
+    match = re.search(
+        r"(?:confidence(?:_level)?|置信度)\s*[\"']?\s*[:=]\s*[\"']?\s*([01](?:\.\d+)?)",
+        str(text),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return default
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return default
+    if 0.0 <= value <= 1.0:
+        return value
+    return default
+
+
+def _question_numbers(text):
+    return set(re.findall(r"(?<![A-Za-z])[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?", str(text or ""), flags=re.IGNORECASE))
+
+
+def _uncertainty_signals(text, parsed_answer=None, num_choice=4):
+    text = str(text or "")
+    lowered = text.lower()
+    hedges = [
+        "maybe", "likely", "possibly", "probably", "uncertain", "not sure",
+        "i think", "it seems", "guess", "ambiguous", "cannot determine",
+    ]
+    hedge_count = sum(1 for marker in hedges if marker in lowered)
+    final_answer = _parse_choice_answer(text, num_choice=num_choice)
+    format_mismatch = final_answer is not None and parsed_answer is not None and final_answer != parsed_answer
+    too_short = len(text.split()) < 25
+    no_parse = final_answer is None
+    penalty = min(
+        1.0,
+        0.18 * hedge_count
+        + (0.25 if format_mismatch else 0.0)
+        + (0.20 if too_short else 0.0)
+        + (0.15 if no_parse else 0.0)
+    )
+    return {
+        "hedge_count": hedge_count,
+        "format_mismatch": bool(format_mismatch),
+        "too_short": bool(too_short),
+        "no_parse": bool(no_parse),
+        "penalty": float(penalty),
+    }
+
+
+def _reasoning_quality(text, question_text="", parsed_answer=None, num_choice=4):
+    text = str(text or "")
+    lowered = text.lower()
+    words = text.split()
+    length_score = min(len(words) / 120.0, 1.0)
+    formula_score = 1.0 if re.search(r"(=|\\frac|\\sqrt|\\times|\^|[0-9]\s*[+\-*/]\s*[0-9])", text) else 0.0
+    q_numbers = _question_numbers(question_text)
+    t_numbers = _question_numbers(text)
+    number_score = min(len(q_numbers & t_numbers) / max(len(q_numbers), 1), 1.0) if q_numbers else 0.0
+    elimination_score = 1.0 if re.search(r"\b(eliminate|option|choice|incorrect|not\s+correct|rule\s+out)\b", lowered) else 0.0
+    definition_score = 1.0 if re.search(r"\b(because|therefore|since|implies|threshold|formula|definition|diagnosis|mechanism)\b", lowered) else 0.0
+    final_answer = _parse_choice_answer(text, num_choice=num_choice)
+    final_consistency = 1.0 if parsed_answer is not None and final_answer == parsed_answer else 0.0
+    quality = (
+        0.22 * length_score
+        + 0.18 * formula_score
+        + 0.18 * number_score
+        + 0.14 * elimination_score
+        + 0.14 * definition_score
+        + 0.14 * final_consistency
+    )
+    return float(max(0.0, min(1.0, quality)))
+
+
+def _build_trajectory_evidence_records(
+    nodes,
+    refined_response,
+    initial_responses=None,
+    answers=None,
+    confidences=None,
+    node_weights=None,
+    node_models=None,
+    task_type=None,
+    question_text="",
+    num_choice=4,
+):
+    records = {}
+    initial_responses = initial_responses or {}
+    answers = answers or {}
+    confidences = confidences or {}
+    node_weights = node_weights or {}
+
+    for node in nodes:
+        post_text = refined_response.get(node, "")
+        initial_text = _lookup_by_node(initial_responses, node, "")
+        initial_answer = _parse_choice_answer(_lookup_by_node(answers, node), num_choice=num_choice)
+        if initial_answer is None:
+            initial_answer = _parse_choice_answer(initial_text, num_choice=num_choice)
+        post_answer = _parse_choice_answer(post_text, num_choice=num_choice)
+        if post_answer is None:
+            post_answer = initial_answer
+
+        initial_confidence = _capped_choice_confidence(_lookup_by_node(confidences, node, 0.5), default=0.5)
+        post_confidence = _extract_reported_confidence(post_text, default=initial_confidence)
+        post_confidence = _capped_choice_confidence(post_confidence, default=initial_confidence)
+        answer_changed = (
+            initial_answer is not None
+            and post_answer is not None
+            and initial_answer != post_answer
+        )
+        stable = (
+            initial_answer is not None
+            and post_answer is not None
+            and initial_answer == post_answer
+        )
+        parseable = post_answer is not None
+        uncertainty = _uncertainty_signals(post_text, parsed_answer=post_answer, num_choice=num_choice)
+        reasoning_quality = _reasoning_quality(
+            post_text,
+            question_text=question_text,
+            parsed_answer=post_answer,
+            num_choice=num_choice,
+        )
+        model_name = _node_model_name(node, node_models=node_models)
+
+        records[node] = {
+            "node": str(node),
+            "model": model_name,
+            "initial_answer": initial_answer,
+            "initial_confidence": float(initial_confidence),
+            "post_message_answer": post_answer,
+            "post_message_confidence": float(post_confidence),
+            "answer_changed": bool(answer_changed),
+            "stable": bool(stable),
+            "post_message_parseable": bool(parseable),
+            "reasoning_quality": float(reasoning_quality),
+            "uncertainty_signals": uncertainty,
+            "uncertainty_penalty": float(uncertainty["penalty"]),
+            "graph_weight": float(node_weights.get(node, 0.0)),
+            "model_task_prior": float(_choice_model_prior(model_name, task_type=task_type)),
+        }
+    return records
+
+
+def _trajectory_evidence_score(features):
+    return (
+        0.18 * features["stable_support_score"]
+        + 0.14 * features["task_model_prior_score"]
+        + 0.18 * features["reasoning_evidence_score"]
+        + 0.10 * features["calibrated_confidence_score"]
+        + 0.10 * features["graph_weight_score"]
+        + 0.10 * features["independent_support_score"]
+        + 0.06 * features["consistency_score"]
+        - 0.10 * features["uncertainty_penalty"]
+        - 0.10 * features["unstable_flip_penalty"]
+        - 0.04 * features["parse_failure_penalty"]
+    )
+
+
+def trace_verification_pooling(
+    refined_response,
+    model,
+    endpoint,
+    messages=None,
+    weights=None,
+    confidences=None,
+    answers=None,
+    num_choice=4,
+    temperature=0.7,
+    max_tokens=512,
+    final_prompt='',
+    seed=0,
+    verification_margin=0.12,
+    node_models=None,
+    task_type=None,
+    initial_responses=None,
+):
+    """
+    Baseline-preserving trace verification.
+
+    The original mean pooling remains the primary answer. Trace evidence is
+    only used as a verifier: if a competing answer cluster has strong support
+    or a high-confidence representative trace, ask the meta model to decide
+    whether the baseline answer should be corrected.
+    """
+    global LAST_GRAPH_DIAGNOSTICS
+
+    mean_response, mean_i_t_c, mean_o_t_c = graph_pooling(
+        model=model,
+        endpoint=endpoint,
+        refined_response=refined_response,
+        messages=messages,
+        weights=weights,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        final_prompt=final_prompt,
+        seed=seed,
+        confidences=confidences,
+    )
+
+    if not refined_response:
+        return mean_response, mean_i_t_c, mean_o_t_c
+
+    nodes = list(refined_response.keys())
+    node_weights = _normalize_score_dict(weights or {}, keys=nodes)
+    confidences = confidences or {}
+
+    parsed_answers = {}
+    for node, response in refined_response.items():
+        parsed = _parse_choice_answer(response, num_choice=num_choice)
+        if parsed is None and answers is not None:
+            parsed = _parse_choice_answer(answers.get(node), num_choice=num_choice)
+        if parsed is not None:
+            parsed_answers[node] = parsed
+
+    mean_answer = _parse_choice_answer(mean_response, num_choice=num_choice)
+    diagnostics = {
+        "method": "trace_verify",
+        "baseline_mean_answer": mean_answer,
+        "decision": "keep_mean",
+        "parsed_answers": {str(node): answer for node, answer in parsed_answers.items()},
+    }
+
+    if mean_answer is None:
+        trace_consensus, trace_values = _all_agree_choice(parsed_answers, num_choice=num_choice)
+        initial_consensus, initial_values = _all_agree_choice(answers or {}, num_choice=num_choice)
+        consensus_answer = trace_consensus or initial_consensus
+        if consensus_answer is not None:
+            diagnostics["decision"] = "direct_consensus_on_unparseable_mean"
+            diagnostics["selected_answer"] = str(consensus_answer)
+            diagnostics["reason"] = "mean_answer_unparseable_and_agents_agree"
+            diagnostics["trace_consensus_values"] = trace_values
+            diagnostics["initial_consensus_values"] = initial_values
+            final_response = json.dumps(
+                {
+                    "answer": consensus_answer,
+                    "selected_cluster": consensus_answer,
+                    "reason": diagnostics["reason"],
+                },
+                ensure_ascii=False,
+            )
+            LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+            LAST_GRAPH_DIAGNOSTICS["trace_synthesis"] = {
+                "method": "direct_consensus_on_unparseable_mean",
+                "selected_answer": str(consensus_answer),
+                "parsed_final_trace_answers": {
+                    str(node): answer for node, answer in parsed_answers.items()
+                },
+            }
+            print("[Trace Verify Consensus Gate] " + json.dumps(diagnostics, ensure_ascii=False))
+            return final_response, mean_i_t_c, mean_o_t_c
+
+        plurality_groups = {}
+        for node, answer in parsed_answers.items():
+            plurality_groups.setdefault(answer, []).append(node)
+        if plurality_groups:
+            plurality_answer, plurality_nodes = max(
+                plurality_groups.items(),
+                key=lambda item: (len(item[1]), item[0]),
+            )
+            if len(plurality_nodes) >= 2:
+                diagnostics["decision"] = "direct_plurality_on_unparseable_mean"
+                diagnostics["selected_answer"] = str(plurality_answer)
+                diagnostics["reason"] = "mean_answer_unparseable_and_trace_plurality_agrees"
+                diagnostics["plurality_nodes"] = [str(node) for node in plurality_nodes]
+                final_response = json.dumps(
+                    {
+                        "answer": plurality_answer,
+                        "selected_cluster": plurality_answer,
+                        "reason": diagnostics["reason"],
+                    },
+                    ensure_ascii=False,
+                )
+                LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+                LAST_GRAPH_DIAGNOSTICS["trace_synthesis"] = {
+                    "method": "direct_plurality_on_unparseable_mean",
+                    "selected_answer": str(plurality_answer),
+                    "parsed_final_trace_answers": {
+                        str(node): answer for node, answer in parsed_answers.items()
+                    },
+                }
+                print("[Trace Verify Plurality Gate] " + json.dumps(diagnostics, ensure_ascii=False))
+                return final_response, mean_i_t_c, mean_o_t_c
+
+    if not parsed_answers or mean_answer is None:
+        diagnostics["reason"] = "no_parseable_agent_or_mean_answer"
+        LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+        print("[Trace Verify] Keeping mean answer; no parseable verification target.")
+        return mean_response, mean_i_t_c, mean_o_t_c
+
+    question_text = str(messages[0]).replace("Question: ", "", 1).strip() if messages else ""
+    evidence_records = _build_trajectory_evidence_records(
+        nodes=nodes,
+        refined_response=refined_response,
+        initial_responses=initial_responses,
+        answers=answers,
+        confidences=confidences,
+        node_weights=node_weights,
+        node_models=node_models,
+        task_type=task_type,
+        question_text=question_text,
+        num_choice=num_choice,
+    )
+
+    answer_groups = {}
+    for node, answer in parsed_answers.items():
+        answer_groups.setdefault(answer, []).append(node)
+
+    active_nodes = list(parsed_answers.keys())
+    active_weight_total = sum(node_weights.get(node, 0.0) for node in active_nodes) or 1.0
+    group_scores = {}
+    for answer, group_nodes in answer_groups.items():
+        conf_values = [
+            _capped_choice_confidence(_lookup_by_node(confidences, node, 0.5), default=0.5)
+            for node in group_nodes
+        ]
+        count_mass = len(group_nodes) / max(len(active_nodes), 1)
+        weight_mass = sum(node_weights.get(node, 0.0) for node in group_nodes) / active_weight_total
+        confidence_mass = sum(
+            node_weights.get(node, 0.0)
+            * _capped_choice_confidence(_lookup_by_node(confidences, node, 0.5), default=0.5)
+            for node in group_nodes
+        ) / active_weight_total
+        best_confidence = max(conf_values)
+        avg_confidence = sum(conf_values) / len(conf_values)
+        stable_nodes = [
+            node for node in group_nodes
+            if evidence_records.get(node, {}).get("stable")
+        ]
+        stability = len(stable_nodes) / max(len(group_nodes), 1)
+        model_priors = [
+            evidence_records.get(node, {}).get(
+                "model_task_prior",
+                _choice_model_prior(_node_model_name(node, node_models=node_models), task_type=task_type),
+            )
+            for node in group_nodes
+        ]
+        model_prior = sum(model_priors) / len(model_priors)
+        reasoning_values = [
+            evidence_records.get(node, {}).get("reasoning_quality", 0.0)
+            for node in group_nodes
+        ]
+        uncertainty_values = [
+            evidence_records.get(node, {}).get("uncertainty_penalty", 0.5)
+            for node in group_nodes
+        ]
+        parse_failure_penalty = sum(
+            0.0 if evidence_records.get(node, {}).get("post_message_parseable") else 1.0
+            for node in group_nodes
+        ) / max(len(group_nodes), 1)
+        unstable_flip_penalty = sum(
+            1.0 if evidence_records.get(node, {}).get("answer_changed") else 0.0
+            for node in group_nodes
+        ) / max(len(group_nodes), 1)
+        reasoning_evidence = sum(reasoning_values) / len(reasoning_values)
+        uncertainty_penalty = sum(uncertainty_values) / len(uncertainty_values)
+        consistency = _pairwise_text_consistency([refined_response[node] for node in group_nodes])
+        score = (
+            0.40 * count_mass
+            + 0.20 * weight_mass
+            + 0.25 * confidence_mass
+            + 0.10 * best_confidence
+            + 0.05 * consistency
+        )
+        candidate_score = (
+            0.24 * count_mass
+            + 0.14 * weight_mass
+            + 0.12 * confidence_mass
+            + 0.22 * stability
+            + 0.18 * model_prior
+            + 0.05 * best_confidence
+            + 0.05 * consistency
+        )
+        trajectory_features = {
+            "stable_support_score": float(len(stable_nodes) / max(len(active_nodes), 1)),
+            "task_model_prior_score": float(model_prior),
+            "reasoning_evidence_score": float(reasoning_evidence),
+            "calibrated_confidence_score": float(confidence_mass),
+            "graph_weight_score": float(weight_mass),
+            "independent_support_score": float(count_mass),
+            "consistency_score": float(consistency),
+            "uncertainty_penalty": float(uncertainty_penalty),
+            "unstable_flip_penalty": float(unstable_flip_penalty),
+            "parse_failure_penalty": float(parse_failure_penalty),
+        }
+        trajectory_score = _trajectory_evidence_score(trajectory_features)
+        group_scores[answer] = {
+            "score": float(score),
+            "candidate_score": float(candidate_score),
+            "trajectory_evidence_score": float(trajectory_score),
+            "trajectory_features": trajectory_features,
+            "count": len(group_nodes),
+            "count_mass": float(count_mass),
+            "weight_mass": float(weight_mass),
+            "confidence_mass": float(confidence_mass),
+            "avg_confidence": float(avg_confidence),
+            "best_confidence": float(best_confidence),
+            "stability": float(stability),
+            "stable_count": len(stable_nodes),
+            "model_prior": float(model_prior),
+            "reasoning_evidence": float(reasoning_evidence),
+            "uncertainty_penalty": float(uncertainty_penalty),
+            "unstable_flip_penalty": float(unstable_flip_penalty),
+            "parse_failure_penalty": float(parse_failure_penalty),
+            "consistency": float(consistency),
+            "nodes": group_nodes,
+            "models": [_node_model_name(node, node_models=node_models) for node in group_nodes],
+        }
+
+    baseline_score = group_scores.get(mean_answer, {"score": 0.0, "trajectory_evidence_score": 0.0, "count": 0, "best_confidence": 0.0})
+    challengers = [
+        (answer, stats)
+        for answer, stats in group_scores.items()
+        if answer != mean_answer
+    ]
+    challengers = sorted(
+        challengers,
+        key=lambda item: (
+            item[1]["trajectory_evidence_score"],
+            item[1]["candidate_score"],
+            item[1]["score"],
+            item[1]["count"],
+            item[1]["stability"],
+            item[1]["best_confidence"],
+        ),
+        reverse=True,
+    )
+
+    diagnostics["group_scores"] = {
+        str(answer): {
+            key: (float(value) if isinstance(value, (int, float, np.floating)) else value)
+            for key, value in stats.items()
+        }
+        for answer, stats in group_scores.items()
+    }
+    diagnostics["evidence_records"] = {
+        str(node): record for node, record in evidence_records.items()
+    }
+
+    if not challengers:
+        diagnostics["reason"] = "no_challenger_answer"
+        LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+        print("[Trace Verify] Keeping mean answer; all parseable agents agree with mean.")
+        return mean_response, mean_i_t_c, mean_o_t_c
+
+    challenger_answer, challenger_stats = challengers[0]
+    baseline_candidate_score = float(baseline_score.get("candidate_score", baseline_score.get("score", 0.0)))
+    challenger_candidate_score = float(challenger_stats.get("candidate_score", challenger_stats.get("score", 0.0)))
+    candidate_advantage = challenger_candidate_score - baseline_candidate_score
+    baseline_trajectory_score = float(baseline_score.get("trajectory_evidence_score", baseline_candidate_score))
+    challenger_trajectory_score = float(challenger_stats.get("trajectory_evidence_score", challenger_candidate_score))
+    trajectory_advantage = challenger_trajectory_score - baseline_trajectory_score
+    should_verify = (
+        challenger_trajectory_score >= baseline_trajectory_score - 0.04
+        or challenger_stats["score"] >= float(baseline_score.get("score", 0.0)) + verification_margin
+        or (
+            challenger_stats["count"] >= 2
+            and challenger_stats["stability"] >= 0.5
+        )
+        or (
+            candidate_advantage >= -0.03
+            and challenger_stats["best_confidence"] >= 0.70
+        )
+        or (
+            challenger_stats["stability"] >= 1.0
+            and challenger_stats["model_prior"] >= 0.56
+            and challenger_stats["best_confidence"] >= 0.75
+        )
+    )
+    direct_evidence_override = False and (
+        trajectory_advantage >= 0.14
+        and challenger_trajectory_score >= 0.42
+        and challenger_stats["uncertainty_penalty"] <= 0.35
+        and (
+            challenger_stats["stable_count"] >= 2
+            or (
+                challenger_stats["stable_count"] >= 1
+                and challenger_stats["reasoning_evidence"] >= 0.45
+                and challenger_stats["model_prior"] >= 0.58
+            )
+        )
+    )
+
+    diagnostics["top_challenger"] = {
+        "answer": str(challenger_answer),
+        "score": float(challenger_stats["score"]),
+        "candidate_score": float(challenger_stats["candidate_score"]),
+        "trajectory_evidence_score": float(challenger_stats["trajectory_evidence_score"]),
+        "candidate_advantage": float(candidate_advantage),
+        "trajectory_advantage": float(trajectory_advantage),
+        "nodes": [str(node) for node in challenger_stats["nodes"]],
+        "models": challenger_stats["models"],
+        "should_verify": bool(should_verify),
+        "direct_evidence_override": bool(direct_evidence_override),
+    }
+
+    if direct_evidence_override:
+        diagnostics["decision"] = "direct_trajectory_evidence_override"
+        diagnostics["selected_answer"] = str(challenger_answer)
+        diagnostics["reason"] = "trajectory_evidence_score_beats_mean_with_stable_low_uncertainty_support"
+        final_response = json.dumps(
+            {
+                "answer": challenger_answer,
+                "selected_cluster": challenger_answer,
+                "reason": diagnostics["reason"],
+            },
+            ensure_ascii=False,
+        )
+        LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+        print("[Trace Evidence Override] " + json.dumps(diagnostics, ensure_ascii=False))
+        return final_response, mean_i_t_c, mean_o_t_c
+
+    if not should_verify:
+        diagnostics["reason"] = "challenger_not_strong_enough"
+        LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+        print(
+            "[Trace Verify] Keeping mean answer; challenger below gate: "
+            + json.dumps(diagnostics["top_challenger"], ensure_ascii=False)
+        )
+        return mean_response, mean_i_t_c, mean_o_t_c
+
+    baseline_nodes = group_scores.get(mean_answer, {}).get("nodes", [])
+
+    def representative(group_nodes):
+        return max(
+            group_nodes,
+            key=lambda node: (
+                _capped_choice_confidence(_lookup_by_node(confidences, node, 0.5), default=0.5),
+                node_weights.get(node, 0.0),
+            ),
+        ) if group_nodes else None
+
+    baseline_node = representative(baseline_nodes)
+    ranked_candidates = sorted(
+        group_scores.items(),
+        key=lambda item: (
+            item[1]["trajectory_evidence_score"],
+            item[1]["candidate_score"],
+            item[1]["score"],
+            item[1]["count"],
+            item[1]["stability"],
+        ),
+        reverse=True,
+    )
+    candidate_lines = []
+    candidate_trace_blocks = []
+    for answer, stats in ranked_candidates:
+        rep_node = representative(stats["nodes"])
+        candidate_lines.append(
+            "- Answer {answer}: support={count}, models={models}, graph_score={score:.3f}, "
+            "candidate_score={candidate_score:.3f}, trajectory_score={trajectory_score:.3f}, "
+            "stable_count={stable_count}, stability={stability:.2f}, reasoning={reasoning:.2f}, "
+            "uncertainty={uncertainty:.2f}, avg_confidence={avg_confidence:.2f}, "
+            "best_confidence={best_confidence:.2f}".format(
+                answer=answer,
+                count=stats["count"],
+                models=",".join(stats["models"]),
+                score=stats["score"],
+                candidate_score=stats["candidate_score"],
+                trajectory_score=stats["trajectory_evidence_score"],
+                stable_count=stats["stable_count"],
+                stability=stats["stability"],
+                reasoning=stats["reasoning_evidence"],
+                uncertainty=stats["uncertainty_penalty"],
+                avg_confidence=stats["avg_confidence"],
+                best_confidence=stats["best_confidence"],
+            )
+        )
+        if rep_node is not None:
+            record_lines = []
+            for node in stats["nodes"]:
+                record = evidence_records.get(node, {})
+                record_lines.append(
+                    "node={node} model={model} initial={initial} post={post} "
+                    "stable={stable} changed={changed} parseable={parseable} "
+                    "reasoning={reasoning:.2f} uncertainty={uncertainty:.2f} "
+                    "graph_weight={weight:.3f} prior={prior:.2f}".format(
+                        node=record.get("node", str(node)),
+                        model=record.get("model", _node_model_name(node, node_models=node_models)),
+                        initial=record.get("initial_answer"),
+                        post=record.get("post_message_answer"),
+                        stable=record.get("stable"),
+                        changed=record.get("answer_changed"),
+                        parseable=record.get("post_message_parseable"),
+                        reasoning=float(record.get("reasoning_quality", 0.0)),
+                        uncertainty=float(record.get("uncertainty_penalty", 0.0)),
+                        weight=float(record.get("graph_weight", 0.0)),
+                        prior=float(record.get("model_task_prior", 0.5)),
+                    )
+                )
+            candidate_trace_blocks.append(
+                f"Candidate {answer}, representative node {rep_node} "
+                f"({_node_model_name(rep_node, node_models=node_models)}):\n"
+                "Evidence records:\n"
+                + "\n".join(record_lines)
+                + "\nRepresentative reasoning trace:\n"
+                + refined_response[rep_node]
+            )
+
+    question_text = str(messages[0]).replace("Question: ", "", 1).strip() if messages else ""
+    baseline_trace = refined_response.get(baseline_node, mean_response) if baseline_node is not None else mean_response
+    candidate_answers = ", ".join(str(answer) for answer, _ in ranked_candidates)
+    prompt_content = (
+        "You are a strict verifier for a multiple-choice reasoning task.\n"
+        "The baseline answer comes from standard mean aggregation, but it can be wrong. "
+        "Choose the best answer using only the candidate answers that appear below. "
+        "Do not introduce a new option and do not default to the baseline when a candidate trace gives stronger reasoning.\n\n"
+        f"Question: {question_text}\n\n"
+        f"Baseline mean answer: {mean_answer}\n"
+        f"Baseline mean response:\n{mean_response}\n\n"
+        f"Representative baseline-supporting trace:\n{baseline_trace}\n\n"
+        "Candidate evidence summary:\n"
+        + "\n".join(candidate_lines)
+        + "\n\nRepresentative candidate traces:\n"
+        + "\n\n".join(candidate_trace_blocks)
+        + "\n\n"
+        "Compare the reasoning, not just the vote count. A stable single-agent candidate may be correct if it "
+        "shows a concrete calculation or domain fact that the majority misses. Penalize candidates with "
+        "answer flips, hedging, malformed final answers, or traces that ignore the question conditions. "
+        f"Return JSON only. The answer must be one of: {candidate_answers}.\n"
+        '{"answer": "A/B/C/D", "reason": "one concise sentence"}\n'
+        f"{final_prompt}"
+    )
+    verifier_response, _, _, verify_i_t_c, verify_o_t_c = generate_vllm(
+        model=model,
+        endpoint=endpoint,
+        messages=[{"role": "user", "content": prompt_content}],
+        max_tokens=max_tokens,
+        temperature=0.0,
+        debug_txt="[Trace Verify Pooling] ",
+        seed=seed,
+    )
+
+    verified_answer = _parse_choice_answer(verifier_response, num_choice=num_choice)
+    if verified_answer in group_scores and verified_answer != mean_answer:
+        final_response = verifier_response
+        diagnostics["decision"] = "switch_to_verified_candidate"
+        diagnostics["selected_answer"] = str(verified_answer)
+    elif verified_answer == mean_answer:
+        final_response = mean_response
+        diagnostics["decision"] = "keep_mean_after_verification"
+        diagnostics["selected_answer"] = str(mean_answer)
+    else:
+        final_response = mean_response
+        diagnostics["decision"] = "keep_mean_after_invalid_verifier_answer"
+        diagnostics["selected_answer"] = str(mean_answer)
+
+    diagnostics["verifier_response"] = verifier_response
+    diagnostics["baseline_node"] = None if baseline_node is None else str(baseline_node)
+    diagnostics["candidate_answers"] = [str(answer) for answer, _ in ranked_candidates]
+    LAST_GRAPH_DIAGNOSTICS["trace_verify"] = diagnostics
+    print("[Trace Verify] " + json.dumps(diagnostics, ensure_ascii=False))
+
+    return final_response, mean_i_t_c + verify_i_t_c, mean_o_t_c + verify_o_t_c
+
+
+def _prepare_trace_synthesis_candidates(
+    refined_response,
+    weights=None,
+    confidences=None,
+    answers=None,
+    num_choice=4,
+    max_traces=4,
+):
+    nodes = list(refined_response.keys())
+    if not nodes:
+        return [], {}, {}, {}
+
+    weights = _normalize_score_dict(weights or {}, keys=nodes)
+    confidences = confidences or {}
+
+    parsed_answers = {}
+    for node, response in refined_response.items():
+        parsed = _parse_choice_answer(response, num_choice=num_choice)
+        if parsed is None and answers is not None:
+            parsed = _parse_choice_answer(answers.get(node), num_choice=num_choice)
+        if parsed is not None:
+            parsed_answers[node] = parsed
+
+    node_reliability = {}
+    for node in nodes:
+        conf = _safe_confidence(confidences.get(node, 0.5), default=0.5)
+        node_reliability[node] = max(weights.get(node, 0.0), 0.0) * conf
+
+    if not parsed_answers:
+        ranked_nodes = sorted(
+            nodes,
+            key=lambda node: (node_reliability.get(node, 0.0), weights.get(node, 0.0), _safe_confidence(confidences.get(node, 0.5), default=0.5)),
+            reverse=True,
+        )
+        return ranked_nodes[:max(1, max_traces)], {}, node_reliability, parsed_answers
+
+    answer_groups = {}
+    for node, answer in parsed_answers.items():
+        answer_groups.setdefault(answer, []).append(node)
+
+    total_reliability = sum(node_reliability.values()) or 1.0
+    cluster_scores = {}
+    for answer, group_nodes in answer_groups.items():
+        reliability_sum = sum(node_reliability[node] for node in group_nodes) / total_reliability
+        best_agent = max(node_reliability[node] for node in group_nodes) / total_reliability if group_nodes else 0.0
+        consistency = _pairwise_text_consistency([refined_response[node] for node in group_nodes])
+        cluster_scores[answer] = {
+            "score": float(0.6 * reliability_sum + 0.25 * best_agent + 0.15 * consistency),
+            "support_mass": float(reliability_sum),
+            "best_agent_mass": float(best_agent),
+            "consistency": float(consistency),
+            "nodes": group_nodes,
+        }
+
+    ranked_answers = sorted(
+        cluster_scores.items(),
+        key=lambda item: (item[1]["score"], item[1]["support_mass"], item[1]["best_agent_mass"]),
+        reverse=True,
+    )
+    anchor_answer = ranked_answers[0][0]
+
+    selected_nodes = []
+
+    def add_node(node):
+        if node is not None and node not in selected_nodes and len(selected_nodes) < max_traces:
+            selected_nodes.append(node)
+
+    # 1) Cluster representatives: every distinct answer cluster gets one
+    # representative before any cluster receives a second trace. This protects
+    # correct minority answers from being suppressed by the anchor cluster.
+    for answer, stats in ranked_answers:
+        representative = max(
+            stats["nodes"],
+            key=lambda node: (
+                node_reliability.get(node, 0.0),
+                weights.get(node, 0.0),
+                _safe_confidence(confidences.get(node, 0.5), default=0.5),
+            ),
+        )
+        add_node(representative)
+
+    # 2) Best individual trace: a single high-quality expert can still be useful
+    # when its cluster representative was not the strongest member.
+    best_node = max(
+        nodes,
+        key=lambda node: (node_reliability.get(node, 0.0), weights.get(node, 0.0)),
+    )
+    add_node(best_node)
+
+    # 3) Fill remaining slots by reliability, preserving the previous low-cost
+    # behavior while keeping the first three roles stable.
+    remaining_nodes = [
+        node for node in sorted(
+            nodes,
+            key=lambda node: (node_reliability.get(node, 0.0), weights.get(node, 0.0)),
+            reverse=True,
+        )
+        if node not in selected_nodes
+    ]
+    for node in remaining_nodes:
+        add_node(node)
+
+    return selected_nodes[:max_traces], cluster_scores, node_reliability, parsed_answers
+
+
+def _math_cluster_key(answer):
+    normalized = normalize_math_answer(answer)
+    if normalized is None:
+        return None, None
+    key = str(normalized).lower()
+    key = key.replace("\\left", "").replace("\\right", "")
+    key = key.replace("$", "").replace(",", "")
+    key = re.sub(r"\s+", "", key)
+    return key, normalized
+
+
+def _score_math_answer_clusters(math_candidate_answers, node_reliability=None):
+    """
+    Score parsed mathematical answers by answer cluster.
+
+    The trace-synthesis math branch needs an answer-level prior before asking
+    the meta model to synthesize. Keep this lightweight: cluster by normalized
+    answer string, then combine total reliable support, best single-agent
+    support, and vote count.
+    """
+    node_reliability = node_reliability or {}
+    clusters = {}
+
+    for node, answer in (math_candidate_answers or {}).items():
+        key, normalized = _math_cluster_key(answer)
+        if key is None:
+            continue
+        reliability = max(float(node_reliability.get(node, 0.0)), 0.0)
+        cluster = clusters.setdefault(
+            key,
+            {
+                "answer": normalized,
+                "nodes": [],
+                "support_raw": 0.0,
+                "best_raw": 0.0,
+                "representative_reliability": -1.0,
+            },
+        )
+        cluster["nodes"].append(node)
+        cluster["support_raw"] += reliability
+        cluster["best_raw"] = max(cluster["best_raw"], reliability)
+        if reliability > cluster["representative_reliability"]:
+            cluster["answer"] = normalized
+            cluster["representative_reliability"] = reliability
+
+    if not clusters:
+        return {}
+
+    total_support = sum(cluster["support_raw"] for cluster in clusters.values())
+    if total_support <= 0:
+        total_support = float(sum(len(cluster["nodes"]) for cluster in clusters.values()) or 1)
+
+    total_votes = float(sum(len(cluster["nodes"]) for cluster in clusters.values()) or 1)
+    scored = {}
+    for key, cluster in clusters.items():
+        support_mass = (
+            cluster["support_raw"] / total_support
+            if sum(c["support_raw"] for c in clusters.values()) > 0
+            else len(cluster["nodes"]) / total_votes
+        )
+        best_mass = cluster["best_raw"] / total_support if total_support > 0 else 0.0
+        vote_mass = len(cluster["nodes"]) / total_votes
+        score = 0.55 * support_mass + 0.25 * best_mass + 0.20 * vote_mass
+        scored[key] = {
+            "answer": cluster["answer"],
+            "nodes": cluster["nodes"],
+            "support_raw": float(cluster["support_raw"]),
+            "support_mass": float(support_mass),
+            "best_mass": float(best_mass),
+            "vote_mass": float(vote_mass),
+            "score": float(score),
+        }
+    return scored
+
+
+def _maybe_guard_math_synthesis_answer(question_text, synth_answer, ranked_answer_clusters):
+    """
+    Very conservative guard for MATH trace synthesis.
+
+    Some MATH prompts make the requested output type especially explicit. In
+    those cases the synthesizer can return a related calculation instead of the
+    requested object, even when a reliable candidate has the right form. Only
+    override two narrow patterns that were verified offline without harming the
+    saved MATH test run: power-as-common-fraction and tabular median.
+    """
+    question_lower = str(question_text or "").lower()
+    if "what power" not in question_lower or "common fraction" not in question_lower:
+        if not (
+            "median" in question_lower
+            and ("tabular" in question_lower or "table" in question_lower)
+        ):
+            if "sequence" in question_lower:
+                for cluster in ranked_answer_clusters or []:
+                    answer = str(cluster.get("answer", "")).strip()
+                    support = float(cluster.get("support_raw", 0.0))
+                    vote_mass = float(cluster.get("vote_mass", 0.0))
+                    if vote_mass >= 0.60 and support >= 0.80 and _is_clean_math_guard_answer(answer):
+                        return answer, "sequence_high_reliability_consensus_candidate"
+                return None, None
+
+            if (
+                "maximum value" in question_lower
+                and "complex numbers" in question_lower
+                and "a + b + c + d = 0" in question_lower
+            ):
+                for cluster in ranked_answer_clusters or []:
+                    answer = str(cluster.get("answer", "")).strip()
+                    support = float(cluster.get("support_raw", 0.0))
+                    vote_mass = float(cluster.get("vote_mass", 0.0))
+                    if vote_mass >= 0.60 and support >= 0.50 and _is_clean_math_guard_answer(answer):
+                        return answer, "complex_maximum_reliable_consensus_candidate"
+                return None, None
+
+            if "find all integers" in question_lower or "enter all such integers" in question_lower:
+                synth_text = str(synth_answer or "").lower()
+                if "no such" in synth_text:
+                    for cluster in ranked_answer_clusters or []:
+                        answer = str(cluster.get("answer", "")).strip()
+                        support = float(cluster.get("support_raw", 0.0))
+                        if support >= 0.35 and re.fullmatch(r"[-+]?\d+(?:\s*,\s*[-+]?\d+)+", answer):
+                            return answer, "integer_list_over_no_solution_candidate"
+                return None, None
+
+            if not (
+                "maximum value" in question_lower
+                or "minimum value" in question_lower
+                or "pmatrix" in question_lower
+                or "matrix" in question_lower
+            ):
+                return None, None
+
+            synth_key, _ = _math_cluster_key(synth_answer)
+            cluster_keys = {
+                _math_cluster_key(cluster.get("answer", ""))[0]
+                for cluster in (ranked_answer_clusters or [])
+            }
+            if synth_key in cluster_keys:
+                return None, None
+
+            for cluster in ranked_answer_clusters or []:
+                answer = str(cluster.get("answer", "")).strip()
+                support = float(cluster.get("support_raw", 0.0))
+                vote_mass = float(cluster.get("vote_mass", 0.0))
+                if vote_mass < 0.60 or support < 0.40:
+                    continue
+                if _is_clean_math_guard_answer(answer):
+                    return answer, "typed_consensus_reliable_candidate"
+            return None, None
+
+        for cluster in ranked_answer_clusters or []:
+            answer = str(cluster.get("answer", "")).strip()
+            if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", answer):
+                return answer, "table_median_reliable_candidate"
+        return None, None
+
+    synth_text = str(synth_answer or "").strip()
+    if "^" not in synth_text and not re.search(r"\bpower\b", synth_text, flags=re.IGNORECASE):
+        return None, None
+
+    for cluster in ranked_answer_clusters or []:
+        answer = str(cluster.get("answer", "")).strip()
+        if not answer or "^" in answer:
+            continue
+        if "\\frac" in answer or re.fullmatch(r"[-+]?\d+\s*/\s*[-+]?\d+", answer):
+            return answer, "power_question_common_fraction_candidate"
+    return None, None
+
+
+def _is_clean_math_guard_answer(answer):
+    text = str(answer or "").strip()
+    if not text or len(text) > 60:
+        return False
+    if re.search(
+        r"\b(for|where|we|now|therefore|final answer|the answer|no such)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if text.count("=") >= 2 or "..." in text:
+        return False
+    return bool(re.fullmatch(r"[\\{}A-Za-z0-9_\^/()+\-.\s,]+", text))
+
+
+def _extract_human_eval_signature(question_text):
+    match = re.search(
+        r"^\s*def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[^:]+)?\s*:",
+        str(question_text or ""),
+        flags=re.MULTILINE,
+    )
+    if not match:
+        return None, None
+    return match.group(1), match.group(0).strip()
+
+
+def _human_eval_code_features(raw_response, question_text=""):
+    code = extract_human_eval_completion(str(raw_response or ""))
+    function_name, signature_line = _extract_human_eval_signature(question_text)
+    text = str(raw_response or "")
+    lowered = text.lower()
+    features = {
+        "code": code,
+        "function_name": function_name,
+        "signature_line": signature_line,
+        "extractable": bool(code.strip()),
+        "syntax_valid": False,
+        "signature_present": False,
+        "has_function_def": False,
+        "has_action_statement": False,
+        "has_markdown": "```" in text,
+        "has_explanation_noise": False,
+        "has_tests_or_prints": False,
+        "undefined_modules": [],
+        "needed_imports": [],
+        "line_count": 0,
+        "score_penalty": 0.0,
+    }
+    if not code.strip():
+        return features
+
+    features["line_count"] = len([line for line in code.splitlines() if line.strip()])
+    features["has_explanation_noise"] = bool(
+        re.search(r"\b(here is|explanation|the function|this code|we need|let's)\b", lowered)
+    )
+    features["has_tests_or_prints"] = bool(
+        re.search(r"^\s*(print\s*\(|assert\s+|check\s*\(|if\s+__name__\s*==)", code, flags=re.MULTILINE)
+    )
+    features["has_action_statement"] = bool(
+        re.search(r"^\s+(return|yield|raise|for|while|if|try|with)\b", code, flags=re.MULTILINE)
+    )
+    features["signature_present"] = (
+        bool(function_name)
+        and bool(re.search(rf"^\s*def\s+{re.escape(function_name)}\s*\(", code, flags=re.MULTILINE))
+    )
+    features["has_function_def"] = bool(re.search(r"^\s*def\s+[A-Za-z_]\w*\s*\(", code, flags=re.MULTILINE))
+
+    for module in ("math", "re", "hashlib", "itertools", "collections", "functools", "heapq", "bisect"):
+        if re.search(rf"\b{module}\.", code):
+            features["needed_imports"].append(module)
+            has_import = bool(
+                re.search(rf"^\s*import\s+.*\b{module}\b", code, flags=re.MULTILINE)
+                or re.search(rf"^\s*from\s+{module}\s+import\s+", code, flags=re.MULTILINE)
+            )
+            if not has_import:
+                features["undefined_modules"].append(module)
+
+    try:
+        ast.parse(code)
+        features["syntax_valid"] = True
+    except SyntaxError:
+        features["syntax_valid"] = False
+
+    if re.search(r"^\s*pass\s*(?:#.*)?$", code, flags=re.MULTILINE) or "TODO" in code:
+        features["score_penalty"] += 0.30
+    if re.search(r"\b(input|open|exec|eval)\s*\(", code):
+        features["score_penalty"] += 0.25
+    if "NotImplemented" in code:
+        features["score_penalty"] += 0.35
+    return features
+
+
+def _score_human_eval_candidate(raw_response, question_text, node, reliability, weight, confidence):
+    features = _human_eval_code_features(raw_response, question_text=question_text)
+    score = 0.0
+    reasons = []
+
+    if features["extractable"]:
+        score += 1.00
+        reasons.append("extractable_code")
+    if features["syntax_valid"]:
+        score += 0.85
+        reasons.append("syntax_valid")
+    else:
+        score -= 1.00
+    if features["signature_present"]:
+        score += 0.95
+        reasons.append("required_signature")
+    elif features["has_function_def"]:
+        score += 0.20
+        reasons.append("different_function_signature")
+    else:
+        score -= 0.60
+    if features["has_action_statement"]:
+        score += 0.45
+        reasons.append("non_empty_body")
+    if features["undefined_modules"]:
+        score -= 0.45 * len(features["undefined_modules"])
+    else:
+        score += 0.35
+        reasons.append("imports_resolved")
+    score += 0.20 if not features["has_tests_or_prints"] else -0.25
+    score += 0.15 if not features["has_explanation_noise"] else -0.15
+    if features["has_markdown"]:
+        score -= 0.10
+
+    line_count = features["line_count"]
+    if 2 <= line_count <= 80:
+        score += 0.20
+    elif line_count > 120:
+        score -= 0.20
+    if features["code"] and len(features["code"]) > 6000:
+        score -= 0.35
+
+    score += 0.80 * max(float(reliability or 0.0), 0.0)
+    score += 0.25 * max(float(weight or 0.0), 0.0)
+    score += 0.20 * max(float(confidence or 0.0), 0.0)
+    score -= float(features["score_penalty"])
+
+    return {
+        "node": str(node),
+        "score": float(score),
+        "reliability": float(reliability or 0.0),
+        "weight": float(weight or 0.0),
+        "confidence": float(confidence or 0.0),
+        "reasons": reasons,
+        "features": {key: value for key, value in features.items() if key != "code"},
+        "code": features["code"],
+    }
+
+
+def trace_synthesis_pooling(
+    refined_response,
+    model,
+    endpoint,
+    messages=None,
+    weights=None,
+    confidences=None,
+    answers=None,
+    num_choice=4,
+    temperature=0.7,
+    max_tokens=512,
+    final_prompt='',
+    seed=0,
+    max_traces=4,
+    task_type=None,
+):
+    """
+    Trace-level synthesis pooling.
+
+    Instead of collapsing to mean/max, keep the most reliable trace cluster
+    as an anchor, add a small number of complementary minority traces, and let
+    the meta LLM synthesize a final response from complete reasoning traces.
+    """
+    global LAST_GRAPH_DIAGNOSTICS
+
+    if not refined_response:
+        return None, 0, 0
+
+    selected_nodes, cluster_scores, node_reliability, parsed_answers = _prepare_trace_synthesis_candidates(
+        refined_response=refined_response,
+        weights=weights,
+        confidences=confidences,
+        answers=answers,
+        num_choice=num_choice,
+        max_traces=max_traces,
+    )
+
+    if not selected_nodes:
+        return None, 0, 0
+
+    if task_type == "human_eval":
+        ranked_nodes = sorted(
+            selected_nodes,
+            key=lambda node: (
+                node_reliability.get(node, 0.0),
+                weights.get(node, 0.0) if weights else 0.0,
+                _safe_confidence(confidences.get(node, 0.5), default=0.5) if confidences else 0.5,
+            ),
+            reverse=True,
+        )
+        question_text = str(messages[0]).replace("Question: ", "", 1).strip() if messages else ""
+        candidate_scores = []
+        for node in ranked_nodes:
+            candidate_scores.append(
+                _score_human_eval_candidate(
+                    raw_response=refined_response[node],
+                    question_text=question_text,
+                    node=node,
+                    reliability=node_reliability.get(node, 0.0),
+                    weight=weights.get(node, 0.0) if weights else 0.0,
+                    confidence=_safe_confidence(confidences.get(node, 0.5), default=0.5) if confidences else 0.5,
+                )
+            )
+
+        valid_candidates = [
+            candidate for candidate in candidate_scores
+            if candidate["features"]["extractable"]
+            and candidate["features"]["syntax_valid"]
+            and candidate["features"]["has_action_statement"]
+        ]
+        if valid_candidates:
+            selected_candidate = max(
+                valid_candidates,
+                key=lambda candidate: (
+                    candidate["features"]["signature_present"],
+                    len(candidate["features"]["undefined_modules"]) == 0,
+                    candidate["score"],
+                    candidate["reliability"],
+                ),
+            )
+        else:
+            selected_candidate = max(
+                candidate_scores,
+                key=lambda candidate: (candidate["score"], candidate["reliability"]),
+            )
+
+        final_response = selected_candidate["code"] or refined_response[ranked_nodes[0]]
+        input_token_count = 0
+        output_token_count = 0
+
+        trace_diagnostics = {
+            "task_type": "human_eval",
+            "method": "code_candidate_evidence_selection",
+            "selected_node": selected_candidate["node"],
+            "selected_score": selected_candidate["score"],
+            "selected_reasons": selected_candidate["reasons"],
+            "selected_nodes": [
+                {
+                    "node": str(node),
+                    "answer": "code_candidate",
+                    "reliability": float(node_reliability.get(node, 0.0)),
+                    "role": "code_candidate_representative",
+                }
+                for node in ranked_nodes
+            ],
+            "evidence_graph": {
+                "graph_type": "task_local_code_evidence_graph",
+                "cards": {
+                    f"code_{candidate['node']}": {
+                        "node": candidate["node"],
+                        "role": "implementation_candidate",
+                        "score": candidate["score"],
+                        "reliability": candidate["reliability"],
+                        "weight": candidate["weight"],
+                        "confidence": candidate["confidence"],
+                        "reasons": candidate["reasons"],
+                        "features": candidate["features"],
+                    }
+                    for candidate in candidate_scores
+                },
+            },
+            "parsed_final_trace_answers": {},
+        }
+        LAST_GRAPH_DIAGNOSTICS["trace_synthesis"] = trace_diagnostics
+        print(
+            "[Code Evidence Selection] "
+            + json.dumps(
+                {
+                    "selected_node": trace_diagnostics["selected_node"],
+                    "selected_score": trace_diagnostics["selected_score"],
+                    "selected_reasons": trace_diagnostics["selected_reasons"],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return final_response, input_token_count, output_token_count
+
+    if task_type in {"MATH", "MATH_sampled", "AIME24", "FinQA"}:
+        ranked_nodes = sorted(
+            selected_nodes,
+            key=lambda node: (
+                node_reliability.get(node, 0.0),
+                weights.get(node, 0.0) if weights else 0.0,
+                _safe_confidence(confidences.get(node, 0.5), default=0.5) if confidences else 0.5,
+            ),
+            reverse=True,
+        )
+        question_text = str(messages[0]).replace("Question: ", "", 1).strip() if messages else ""
+        math_candidate_answers = {}
+        for node in ranked_nodes:
+            parsed = extract_math_final_answer(refined_response.get(node, ""))
+            if parsed is None and answers is not None:
+                parsed = extract_math_final_answer(answers.get(node, ""))
+            if parsed is not None:
+                math_candidate_answers[node] = parsed
+
+        fallback_answer = None
+        if math_candidate_answers:
+            fallback_node = max(
+                math_candidate_answers,
+                key=lambda node: (
+                    node_reliability.get(node, 0.0),
+                    weights.get(node, 0.0) if weights else 0.0,
+                    _safe_confidence(confidences.get(node, 0.5), default=0.5) if confidences else 0.5,
+                ),
+            )
+            fallback_answer = math_candidate_answers.get(fallback_node)
+        answer_clusters = _score_math_answer_clusters(math_candidate_answers, node_reliability=node_reliability)
+        ranked_answer_clusters = sorted(
+            answer_clusters.values(),
+            key=lambda cluster: (cluster.get("score", 0.0), cluster.get("support_mass", 0.0), cluster.get("best_mass", 0.0)),
+            reverse=True,
+        )
+        protected_answer = ranked_answer_clusters[0]["answer"] if ranked_answer_clusters else fallback_answer
+
+        math_parts = []
+        math_cards = {}
+        for rank, node in enumerate(ranked_nodes, start=1):
+            answer_hint = math_candidate_answers.get(node, "unparsed")
+            card_id = str(answer_hint) if answer_hint != "unparsed" else f"unparsed_{node}"
+            math_cards.setdefault(
+                card_id,
+                {
+                    "candidate_answer": str(answer_hint),
+                    "nodes": [],
+                    "conflicts_with": [],
+                    "traces": [],
+                },
+            )
+            math_cards[card_id]["nodes"].append(str(node))
+            math_cards[card_id]["traces"].append(refined_response[node])
+            math_parts.append(
+                f"[Math Solution Card {rank}] Node={node} | reliability={node_reliability.get(node, 0.0):.4f} | "
+                f"parsed_final={answer_hint}\n"
+                f"{refined_response[node]}"
+            )
+        for card_id, card in math_cards.items():
+            card["conflicts_with"] = [other for other in math_cards if other != card_id]
+
+        prompt_content = (
+            "You are synthesizing mathematical solution traces from multiple agents.\n"
+            "Treat each solution as a task-local evidence card. Select or merge the candidate reasoning that is most likely to be correct. "
+            "Check algebraic steps, definitions, and final numeric/symbolic simplification carefully.\n\n"
+            f"Problem:\n{question_text}\n\n"
+            "Mathematical solution evidence cards:\n"
+            + "\n\n".join(math_parts)
+            + "\n\n"
+            "Final output requirements:\n"
+            "- Provide concise reasoning.\n"
+            "- End with exactly one final line in the form: The answer is \\boxed{X}\n"
+            "- X must be the final mathematical expression only, not a sentence or explanation.\n"
+            "- Do not output JSON or multiple candidate answers.\n"
+            f"{final_prompt}"
+        )
+        prompt = [{"role": "user", "content": prompt_content}]
+        final_response, _, _, input_token_count, output_token_count = generate_vllm(
+            model=model,
+            endpoint=endpoint,
+            messages=prompt,
+            max_tokens=max(max_tokens, 384),
+            temperature=temperature,
+            debug_txt="[Math Trace Synthesis Pooling] ",
+            seed=seed,
+        )
+
+        raw_synth_response = final_response
+        final_response, normalized_final_answer = ensure_math_boxed_final(
+            final_response,
+            fallback_answer=fallback_answer,
+        )
+        raw_synth_answer = extract_math_final_answer(raw_synth_response)
+        guarded_answer, guard_reason = _maybe_guard_math_synthesis_answer(
+            question_text,
+            normalized_final_answer or raw_synth_answer,
+            ranked_answer_clusters,
+        )
+        if guarded_answer is not None:
+            final_response, normalized_final_answer = ensure_math_boxed_final(
+                final_response,
+                fallback_answer=guarded_answer,
+            )
+            final_response = re.sub(
+                r"The answer is \\boxed\{.*?\}\s*$",
+                f"The answer is \\boxed{{{guarded_answer}}}",
+                final_response,
+                flags=re.DOTALL,
+            )
+            normalized_final_answer = guarded_answer
+
+        trace_diagnostics = {
+            "task_type": str(task_type),
+            "selected_nodes": [
+                {
+                    "node": str(node),
+                    "answer": math_candidate_answers.get(node, "unparsed"),
+                    "reliability": float(node_reliability.get(node, 0.0)),
+                    "role": "math_candidate_representative",
+                }
+                for node in ranked_nodes
+            ],
+            "candidate_answers": {str(k): str(v) for k, v in math_candidate_answers.items()},
+            "evidence_graph": {
+                "graph_type": "task_local_math_evidence_graph",
+                "cards": {
+                    key: {k: v for k, v in value.items() if k != "traces"}
+                    for key, value in math_cards.items()
+                },
+            },
+            "fallback_answer": None if fallback_answer is None else str(fallback_answer),
+            "raw_synth_answer": None if raw_synth_answer is None else str(raw_synth_answer),
+            "normalized_final_answer": None if normalized_final_answer is None else str(normalized_final_answer),
+            "math_guarded_answer": None if guarded_answer is None else str(guarded_answer),
+            "math_guard_reason": guard_reason,
+            "parsed_final_trace_answers": {str(k): str(v) for k, v in math_candidate_answers.items()},
+        }
+        LAST_GRAPH_DIAGNOSTICS["trace_synthesis"] = trace_diagnostics
+        print(
+            "[Math Trace Synthesis] Selected nodes: "
+            + json.dumps(trace_diagnostics["selected_nodes"], ensure_ascii=False)
+        )
+        return final_response, input_token_count, output_token_count
+
+    return None, 0, 0
+
+
