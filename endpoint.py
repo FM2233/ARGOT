@@ -1,7 +1,7 @@
 import os
 
 
-DEFAULT_HF_HOME = "/mnt/disk/p_wangjie/hf_cache"
+DEFAULT_HF_HOME = ""
 HF_HUB_CACHE = os.environ.get(
     "HF_HUB_CACHE",
     os.path.join(os.environ.get("HF_HOME", DEFAULT_HF_HOME), "hub"),
