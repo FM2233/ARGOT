@@ -1,6 +1,6 @@
 # ARGOT
 
-ARGOT is a multi-agent LLM reasoning framework based on adaptive relational graphs. It uses optimal transport (OT) to construct support and challenge relations among agents, performs conflict-aware message passing, and aggregates final answers through trajectory-level evidence verification.
+ARGOT is a multi-agent LLM reasoning framework based on adaptive relational graphs. It uses optimal transport (OT) to construct support and challenge relations among agents, performs conflict-aware message passing, and fusion final answers through trajectory-level evidence verification.
 
 ## Project Structure
 
